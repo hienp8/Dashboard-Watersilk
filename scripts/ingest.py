@@ -3,6 +3,7 @@
 Dùng: python scripts/ingest.py [thư_mục_inbox] [data.json]   (file .xls cần: pip install xlrd)"""
 import json,re,sys,os,glob,shutil
 import openpyxl
+import inbox_dedup
 GR={'GVS':'Giấy vệ sinh','GVS15':'Giấy vệ sinh','KLM':'Khăn lau mặt','KA':'Khăn ăn','KĐN':'Khăn đa năng','KU':'Khăn ướt','CKTP':'Chiết khấu','ĐC':'Điều chỉnh','KM':'Khuyến mại'}
 RG={'MIỀN NÚI':'Miền Núi','HÀ NỘI':'Hà Nội','ĐBSH':'ĐBSH','MIỀN TRUNG':'Miền Trung','MIỀN NAM':'Miền Nam'}
 KEY={'sales':lambda r:(r[0],r[1]),'xnt':lambda r:(r[0],r[1]),'tt':lambda r:(r[0],r[1]),'dt':lambda r:(r[0],r[1]),'comp':lambda r:(r[0],r[1],r[2]),'plan':lambda r:(r[0],r[1],r[2]),'sx':lambda r:(r[0],r[1],r[2])}
@@ -185,10 +186,19 @@ def main():
     import datetime
     inbox=sys.argv[1] if len(sys.argv)>1 else 'inbox'; dj=sys.argv[2] if len(sys.argv)>2 else 'data/data.json'
     D=json.load(open(dj,encoding='utf-8')); n=0; D.setdefault('log',[])
+    seen_hashes=inbox_dedup.known_processed_hashes(inbox)
     for f in sorted(glob.glob(os.path.join(inbox,'*.xls*'))):
         if f.endswith('.meta.json'): continue
         name=os.path.basename(f); meta={}
         mp=f+'.meta.json'
+        try:
+            digest=inbox_dedup.file_sha256(f)
+        except OSError:
+            digest=''
+        if digest and digest in seen_hashes:
+            print('BỎ QUA',name,'trùng nội dung file đã xử lý')
+            inbox_dedup.drop_duplicate(f)
+            continue
         if os.path.exists(mp):
             try: meta=json.load(open(mp,encoding='utf-8'))
             except Exception: meta={}
@@ -201,6 +211,7 @@ def main():
                 reason=res['__archive__']
                 print('ARCH',name,reason)
                 D['log'].append([now,name,src,by,'Lưu trữ',reason]); n+=1
+                if digest: seen_hashes.add(digest)
                 os.makedirs(os.path.join(inbox,'archive'),exist_ok=True)
                 shutil.move(f,os.path.join(inbox,'archive',name))
                 if os.path.exists(mp): shutil.move(mp,os.path.join(inbox,'archive',name+'.meta.json'))
@@ -208,12 +219,14 @@ def main():
             for k,rows in res.items(): put(D,k,rows)
             kind=', '.join(dict.fromkeys(KN.get(k,k) for k in res)); summ='; '.join(f'{len(v)} dòng {KN.get(k,k)}' for k,v in res.items())
             D['log'].append([now,name,src,by,kind,summ]); n+=1
+            if digest: seen_hashes.add(digest)
             print('OK ',name,{k:len(v) for k,v in res.items()})
             os.makedirs(os.path.join(inbox,'processed'),exist_ok=True)
             shutil.move(f,os.path.join(inbox,'processed',name))
             if os.path.exists(mp): shutil.move(mp,os.path.join(inbox,'processed',name+'.meta.json'))
         except Exception as e:
             print('LỖI',name,e); D['log'].append([now,name,src,by,'Lỗi','Không đọc được: '+str(e)]); n+=1
+            if digest: seen_hashes.add(digest)
             os.makedirs(os.path.join(inbox,'failed'),exist_ok=True); shutil.move(f,os.path.join(inbox,'failed',name))
             if os.path.exists(mp): shutil.move(mp,os.path.join(inbox,'failed',name+'.meta.json'))
     D['log']=D['log'][-500:]

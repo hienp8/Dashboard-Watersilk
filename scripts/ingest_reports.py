@@ -12,6 +12,12 @@ File không thuộc 3 loại trên được giữ nguyên cho scripts/ingest.py.
 """
 import sys, os, re, json, glob, shutil, datetime, traceback
 
+try:
+    import inbox_dedup
+except ImportError:  # khi import từ thư mục scripts không nằm trong sys.path
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import inbox_dedup
+
 
 def read_any(path):
     """Trả về {tên sheet: [các dòng]} cho cả .xlsx và .xls (nhận dạng theo nội dung, không theo đuôi file)."""
@@ -479,12 +485,21 @@ def main():
     logs = []
     dirty = False
     n = 0
+    known_hashes = inbox_dedup.known_processed_hashes(inbox)
     for f in sorted(glob.glob(os.path.join(inbox, '*.xls*'))):
         if f.endswith('.meta.json'):
             continue
         name = os.path.basename(f)
         meta = {}
         mp = f + '.meta.json'
+        try:
+            digest = inbox_dedup.file_sha256(f)
+        except OSError:
+            digest = ''
+        if digest and digest in known_hashes:
+            print('BỎ QUA ', name, 'trùng nội dung file đã xử lý')
+            inbox_dedup.drop_duplicate(f)
+            continue
         if os.path.exists(mp):
             try:
                 meta = json.load(open(mp, encoding='utf-8'))
@@ -537,6 +552,8 @@ def main():
                 continue
             print('OK  ', name, '->', kind, summ)
             logs.append([now, name, src, by, kind, summ])
+            if digest:
+                known_hashes.add(digest)
             os.makedirs(os.path.join(inbox, 'processed'), exist_ok=True)
             shutil.move(f, os.path.join(inbox, 'processed', name))
             if os.path.exists(mp):
@@ -546,6 +563,8 @@ def main():
             print('LỖI ', name, e)
             traceback.print_exc()
             logs.append([now, name, src, by, 'Lỗi', 'Không đọc được: ' + str(e)])
+            if digest:
+                known_hashes.add(digest)
             os.makedirs(os.path.join(inbox, 'failed'), exist_ok=True)
             shutil.move(f, os.path.join(inbox, 'failed', name))
             if os.path.exists(mp):

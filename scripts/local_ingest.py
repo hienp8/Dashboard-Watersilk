@@ -53,8 +53,8 @@ def sync_drive_folder(drive_dir: Path, inbox_dir: Path, data_dir: Path | None = 
             known_hashes.update(json.loads(state_file.read_text(encoding="utf-8")).get("hashes", []))
         except Exception:
             pass
-    # Bảo đảm không nạp trùng các file đang chờ trong inbox/ hoặc đã có trong processed/archive
-    for sub in (inbox_dir, inbox_dir / "processed", inbox_dir / "archive"):
+    # Bảo đảm không nạp trùng các file đang chờ trong inbox/ hoặc đã có trong processed/archive/failed
+    for sub in (inbox_dir, inbox_dir / "processed", inbox_dir / "archive", inbox_dir / "failed"):
         if sub.exists():
             for existing in sub.glob("*.xls*"):
                 if existing.is_file() and not existing.name.endswith(".meta.json"):
@@ -63,22 +63,61 @@ def sync_drive_folder(drive_dir: Path, inbox_dir: Path, data_dir: Path | None = 
                     except OSError:
                         pass
 
+    def _move_to_done(entry: Path, digest: str) -> None:
+        """Chuyển file nguồn sang da-xu-ly, tránh để lại bản trùng nội dung."""
+        dest_done = done_dir / entry.name
+        if dest_done.exists():
+            try:
+                if _file_sha256(dest_done) == digest:
+                    entry.unlink(missing_ok=True)
+                    return
+            except OSError:
+                pass
+            base_stem = f"{entry.stem}_{int(entry.stat().st_mtime)}"
+            idx = 1
+            while dest_done.exists():
+                dest_done = done_dir / f"{base_stem}_{idx}{entry.suffix.lower()}"
+                idx += 1
+        shutil.move(str(entry), str(dest_done))
+
     def _stage_entry(entry: Path, move_to_done: bool) -> None:
         nonlocal known_hashes
         ext = entry.suffix.lower()
         if ext not in {".xls", ".xlsx", ".xlsm"} or entry.name.startswith("~$"):
             return
-        digest = _file_sha256(entry)
+        try:
+            digest = _file_sha256(entry)
+        except OSError:
+            return
         if digest in known_hashes:
             if move_to_done:
-                dest_done = done_dir / entry.name
-                if dest_done.exists():
-                    dest_done = done_dir / f"{entry.stem}_{int(entry.stat().st_mtime)}{ext}"
-                shutil.move(str(entry), str(dest_done))
+                _move_to_done(entry, digest)
             return
         target = inbox_dir / entry.name
         if target.exists():
-            target = inbox_dir / f"{entry.stem}_{int(entry.stat().st_mtime)}{ext}"
+            try:
+                if target.is_file() and _file_sha256(target) == digest:
+                    # Nội dung y hệt đã có sẵn trong inbox (có thể khác tên) -> không tạo thêm bản copy
+                    known_hashes.add(digest)
+                    if move_to_done:
+                        _move_to_done(entry, digest)
+                    return
+            except OSError:
+                pass
+            base_stem = f"{entry.stem}_{int(entry.stat().st_mtime)}"
+            idx = 1
+            target = inbox_dir / f"{base_stem}{ext}"
+            while target.exists():
+                try:
+                    if target.is_file() and _file_sha256(target) == digest:
+                        known_hashes.add(digest)
+                        if move_to_done:
+                            _move_to_done(entry, digest)
+                        return
+                except OSError:
+                    pass
+                target = inbox_dir / f"{base_stem}_{idx}{ext}"
+                idx += 1
         shutil.copy2(entry, target)
         Path(str(target) + ".meta.json").write_text(
             json.dumps(
@@ -93,10 +132,7 @@ def sync_drive_folder(drive_dir: Path, inbox_dir: Path, data_dir: Path | None = 
         )
         known_hashes.add(digest)
         if move_to_done:
-            dest_done = done_dir / entry.name
-            if dest_done.exists():
-                dest_done = done_dir / f"{entry.stem}_{int(entry.stat().st_mtime)}{ext}"
-            shutil.move(str(entry), str(dest_done))
+            _move_to_done(entry, digest)
         copied.append(target.name)
 
     for entry in sorted(drive_dir.iterdir(), key=lambda p: p.stat().st_mtime):
