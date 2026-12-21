@@ -190,21 +190,37 @@ def is_sales(S):
     return None
 
 
-def period_from_name(name):
-    m = re.search(r'[Tt]háng\s*0?(\d{1,2})\s*[.\-/ ]\s*(?:năm\s*)?(\d{4})', name)
+def period_from_text(s):
+    m = re.search(r'[Tt]háng\s*0?(\d{1,2})\s*[.\-/ ]\s*(?:năm\s*)?(20\d{2})', s)
     if m:
         return int(m.group(2)), int(m.group(1))
-    m = re.search(r'T0?(\d{1,2})(?!\d)', name)
-    y = re.search(r'(20\d\d)', name)
+    m = re.search(r'T0?(\d{1,2})(?!\d)', s, re.I)
+    y = re.search(r'(20\d{2})', s)
     if m and y:
         return int(y.group(1)), int(m.group(1))
     return None
 
 
+def period_from_name(name, header_rows=None):
+    per = period_from_text(name)
+    if per:
+        return per
+    if header_rows:
+        blob = ' '.join(txt(c) for r in header_rows for c in r if txt(c))
+        per = period_from_text(blob)
+        if per:
+            return per
+        m = re.search(r'T0?(\d{1,2})(?!\d)', name, re.I)
+        y = re.search(r'(20\d{2})', blob)
+        if m and y:
+            return int(y.group(1)), int(m.group(1))
+    return None
+
+
 def parse_sales(rows, h, name):
-    per = period_from_name(name)
+    per = period_from_name(name, rows[:h + 1])
     if not per:
-        raise ValueError('không xác định được tháng/năm từ tên file (cần dạng "Tháng 10.2026" hoặc "T10 2026")')
+        raise ValueError('không xác định được tháng/năm từ tên file hoặc tiêu đề (cần dạng "Tháng 10.2026" hoặc "T10 2026")')
     y, m = per
     H = {txt(c): j for j, c in enumerate(rows[h]) if txt(c)}
     need = ['Số lượng', 'Doanh số (chưa CK)', 'Doanh số (chưa thuế)']
@@ -346,8 +362,63 @@ def parse_weekly2(rows, name, W):
         for k, v in old['prods'].items():
             prods.setdefault(k, v)
     base = dtm if dtm is not None else dt
-    return {'y': y, 'w': w, 'from': d0.isoformat(), 'to': d1.isoformat(), 'month': month, 'dt': dt, 'dt_thang': dtm, 'dt_kh': kh,
-            'dt_pct': (base / kh * 100) if base is not None and kh else None, 'dt_tuan': True, 'prods': prods, 'file': name}
+    return {'y': y, 'w': w, 'from': (old or {}).get('from') or d0.isoformat(), 'to': (old or {}).get('to') or d1.isoformat(), 'month': month,
+            'dt': dt, 'dt_thang': dtm, 'dt_kh': kh, 'dt_pct': (base / kh * 100) if base is not None and kh else None,
+            'dt_tuan': True, 'prods': prods, 'file': name}
+
+
+def merge_week(existing, incoming, is_format2=False):
+    """Gộp dữ liệu báo cáo tuần 2 định dạng (PTT và BC_TUAN) theo (y, w), không làm mất cột SX/tồn/CLXK."""
+    if not existing:
+        return incoming
+    if is_format2:
+        merged = dict(existing)
+        merged.update(incoming)
+        if existing.get('from'):
+            merged['from'] = existing['from']
+        if existing.get('to'):
+            merged['to'] = existing['to']
+    else:
+        merged = dict(existing)
+        for k in ('y', 'w', 'from', 'to', 'month'):
+            if incoming.get(k) is not None:
+                merged[k] = incoming[k]
+        if existing.get('dt_tuan'):
+            # Giữ doanh thu tuần & lũy kế tháng chính xác từ format BC_TUAN
+            if merged.get('dt_kh') is None and incoming.get('dt_kh') is not None:
+                merged['dt_kh'] = incoming['dt_kh']
+                base = merged.get('dt_thang') if merged.get('dt_thang') is not None else merged.get('dt')
+                if base is not None and merged['dt_kh']:
+                    merged['dt_pct'] = base / merged['dt_kh'] * 100
+        else:
+            for k in ('dt', 'dt_kh', 'dt_pct'):
+                if incoming.get(k) is not None:
+                    merged[k] = incoming[k]
+        merged['file'] = incoming.get('file') or existing.get('file')
+    prods = {}
+    all_keys = list(dict.fromkeys(list(existing.get('prods', {}).keys()) + list(incoming.get('prods', {}).keys())))
+    for k in all_keys:
+        ep = dict(existing.get('prods', {}).get(k, {}))
+        ip = dict(incoming.get('prods', {}).get(k, {}))
+        if is_format2:
+            m_prod = dict(ep)
+            for fk, fv in ip.items():
+                if fv is not None or fk not in m_prod:
+                    m_prod[fk] = fv
+        else:
+            m_prod = dict(ep)
+            for fk, fv in ip.items():
+                if fk in ('dvt', 'ky', 'luyke', 'kh', 'pct') and fv is not None:
+                    m_prod[fk] = fv
+                elif fk == 'thang' and ep.get('thang_src') != 'file' and fv is not None:
+                    m_prod[fk] = fv
+                elif fk not in m_prod:
+                    m_prod[fk] = fv
+        if m_prod.get('thang') is not None and m_prod.get('kh'):
+            m_prod['pct'] = m_prod['thang'] / m_prod['kh'] * 100
+        prods[k] = m_prod
+    merged['prods'] = prods
+    return merged
 
 
 # ---------- 6) Xuất nhập tồn nhà phân phối nhiều tháng (Báo cáo XNT các KV) ----------
@@ -420,8 +491,8 @@ def main():
             except Exception:
                 meta = {}
         now = datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
-        src = meta.get('source') or 'GitHub'
-        by = meta.get('from') or os.environ.get('GITHUB_ACTOR', '') or '?'
+        src = meta.get('source') or ('GitHub' if os.environ.get('GITHUB_ACTIONS') else 'Cục bộ')
+        by = meta.get('from') or os.environ.get('GITHUB_ACTOR', '') or os.environ.get('USERNAME', '') or 'Hệ thống'
         try:
             S = read_any(f)
         except Exception as e:
@@ -431,10 +502,14 @@ def main():
             rows = is_weekly(S)
             if rows is not None:
                 w = parse_weekly(rows, name)
+                old = next((x for x in W['weeks'] if x['y'] == w['y'] and x['w'] == w['w']), None)
+                w = merge_week(old, w, is_format2=False)
                 W['weeks'] = [x for x in W['weeks'] if not (x['y'] == w['y'] and x['w'] == w['w'])] + [w]
                 kind, summ = 'Báo cáo tuần', 'Tuần %d/%d (%s đến %s)' % (w['w'], w['y'], w['from'], w['to'])
             elif is_weekly2(S) is not None:
                 w = parse_weekly2(is_weekly2(S), name, W)
+                old = next((x for x in W['weeks'] if x['y'] == w['y'] and x['w'] == w['w']), None)
+                w = merge_week(old, w, is_format2=True)
                 W['weeks'] = [x for x in W['weeks'] if not (x['y'] == w['y'] and x['w'] == w['w'])] + [w]
                 kind, summ = 'Báo cáo tuần', 'Tuần %d/%d (%s đến %s)' % (w['w'], w['y'], w['from'], w['to'])
             elif is_xnt_multi(S):
