@@ -83,9 +83,11 @@ def parse_weekly(rows, name):
     month = None
     if d:
         frm, to = iso(d.group(1), d.group(2), d.group(3)), iso(d.group(4), d.group(5), d.group(6))
+        # Tháng của báo cáo lấy theo ngày kết thúc kỳ; tránh tiêu đề cột cũ kiểu "Tháng 11/2026"
+        # còn sót trong file tuần tháng 12 làm nhận nhầm kỳ.
         month = int(d.group(5))
     mm = re.search(r'Tháng\s*(\d+)\s*/+\s*(\d{4})', blob)
-    if mm:
+    if month is None and mm:
         month = int(mm.group(1))
     dt = kh = pct = None
     for r in rows[:12]:
@@ -102,8 +104,8 @@ def parse_weekly(rows, name):
         nm = txt(cell(r, 1)).lower()
         for code, rx in PROD:
             if re.search(rx, nm) and code not in prods:
-                prods[code] = {'dvt': txt(cell(r, 2)), 'ky': num(cell(r, 7)), 'thang': num(cell(r, 8)), 'luyke': num(cell(r, 9)),
-                               'kh': num(cell(r, 10)), 'pct': num(cell(r, 11))}
+                prods[code] = {'dvt': txt(cell(r, 2)), 'ky': num(cell(r, 7)), 'thang': num(cell(r, 8)), 'thang_src': 'file' if num(cell(r, 8)) is not None else 'calc',
+                               'luyke': num(cell(r, 9)), 'kh': num(cell(r, 10)), 'pct': num(cell(r, 11))}
     if not prods:
         raise ValueError('không thấy dòng sản phẩm')
     return {'y': y, 'w': w, 'from': frm, 'to': to, 'month': month, 'dt': dt, 'dt_kh': kh, 'dt_pct': pct, 'prods': prods, 'file': name}
